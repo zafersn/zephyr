@@ -31,6 +31,7 @@ static int zms_ate_valid_different_sector(struct zms_fs *fs, const struct zms_at
 					  uint8_t cycle_cnt);
 static int zms_find_ate_with_id(struct zms_fs *fs, zms_id_t id, uint64_t start_addr,
 			     uint64_t end_addr, struct zms_ate *ate, uint64_t *ate_addr);
+static void zms_sector_advance(struct zms_fs *fs, uint64_t *addr);
 
 #ifdef CONFIG_ZMS_LOOKUP_CACHE
 
@@ -559,6 +560,20 @@ static bool zms_close_ate_valid(struct zms_fs *fs, const struct zms_ate *entry)
 		(entry->id == ZMS_HEAD_ID) && !((fs->sector_size - entry->offset) % fs->ate_size));
 }
 
+/* zms_fill_close_ate prepares the close ATE of a sector whose last ATE is at last_addr */
+static void zms_fill_close_ate(struct zms_ate *close_ate, uint64_t last_addr, uint8_t cycle_cnt)
+{
+	/* Initialize all members to 0xff */
+	memset(close_ate, 0xff, sizeof(struct zms_ate));
+
+	close_ate->id = ZMS_HEAD_ID;
+	close_ate->len = 0U;
+	close_ate->offset = (uint32_t)SECTOR_OFFSET(last_addr);
+	close_ate->cycle_cnt = cycle_cnt;
+
+	zms_ate_crc8_update(close_ate);
+}
+
 /* zms_empty_ate_valid validates an sector empty ate.
  * A valid sector empty ate should be:
  * - a valid ate
@@ -690,9 +705,11 @@ static int zms_wipe_partition(struct zms_fs *fs)
 
 /* end of flash routines */
 
-/* Search for the last valid ATE written in a sector and also update data write address
+/* Search for the last valid ATE written in a sector and also update data write address.
+ * cycle_cnt is the cycle counter of that sector.
  */
-static int zms_recover_last_ate(struct zms_fs *fs, uint64_t *addr, uint64_t *data_wra)
+static int zms_recover_last_ate(struct zms_fs *fs, uint8_t cycle_cnt, uint64_t *addr,
+				uint64_t *data_wra)
 {
 	uint64_t data_end_offset;
 	uint64_t data_end_addr;
@@ -718,7 +735,7 @@ static int zms_recover_last_ate(struct zms_fs *fs, uint64_t *addr, uint64_t *dat
 		if (rc) {
 			return rc;
 		}
-		if (!zms_ate_valid(fs, &end_ate)) {
+		if (!zms_ate_valid_different_sector(fs, &end_ate, cycle_cnt)) {
 			goto continue_ate_scan;
 		}
 		/* Found a valid ATE.
@@ -750,6 +767,93 @@ continue_ate_scan:
 	}
 
 	return 0;
+}
+
+/* zms_find_gc_done_ate searches the ATEs of a sector for a gc_done ATE, from the first ATE of
+ * the sector down to last_addr. cycle_cnt is the cycle counter of that sector.
+ * retval: 1 if there is one
+ * retval: 0 if there is none
+ * retval: < 0 if a flash read failed.
+ */
+static int zms_find_gc_done_ate(struct zms_fs *fs, uint64_t last_addr, uint8_t cycle_cnt)
+{
+	int rc;
+	uint64_t addr = zms_close_ate_addr(fs, last_addr);
+	struct zms_ate ate;
+
+	while (addr > last_addr) {
+		addr -= fs->ate_size;
+		rc = zms_flash_ate_rd(fs, addr, &ate);
+		if (rc) {
+			return rc;
+		}
+		if (zms_ate_valid_different_sector(fs, &ate, cycle_cnt) && !ate.len &&
+		    (ate.id == ZMS_HEAD_ID)) {
+			return 1;
+		}
+	}
+
+	return 0;
+}
+
+/* zms_recover_close_ate rebuilds the close ATE of a sector whose close was interrupted.
+ * On devices that need an explicit erase, the location of a partly written close ATE cannot
+ * be written again before the sector is erased. close_ate is updated in RAM only, and only
+ * if the sector was being closed.
+ */
+static int zms_recover_close_ate(struct zms_fs *fs, uint64_t close_addr, uint8_t cycle_cnt,
+				 struct zms_ate *close_ate)
+{
+	int rc;
+	uint8_t next_cycle_cnt;
+	uint64_t addr = close_addr;
+	uint64_t data_wra;
+	struct zms_ate ate;
+
+	rc = zms_flash_cmp_const(fs, close_addr, fs->flash_parameters->erase_value, fs->ate_size);
+	if (rc <= 0) {
+		/* the location is erased: this is an open sector, or a bad flash read */
+		return rc;
+	}
+
+	/* If the next sector was never used, keep this sector open: the next write leaves it
+	 * and adds the empty ATE of the next sector.
+	 */
+	zms_sector_advance(fs, &addr);
+	rc = zms_get_sector_cycle(fs, addr, &next_cycle_cnt);
+	if (rc) {
+		return (rc == -ENOENT) ? 0 : rc;
+	}
+
+	addr = close_addr;
+	rc = zms_recover_last_ate(fs, cycle_cnt, &addr, &data_wra);
+	if (rc) {
+		return rc;
+	}
+
+	/* A delete ATE can use the last location, right at the end of the data. Locations between
+	 * it and the ATE found above can hold what is left of an interrupted write.
+	 */
+	if (SECTOR_OFFSET(data_wra) && (data_wra < addr) && !((addr - data_wra) % fs->ate_size)) {
+		rc = zms_flash_ate_rd(fs, data_wra, &ate);
+		if (rc) {
+			return rc;
+		}
+		if (zms_ate_valid_different_sector(fs, &ate, cycle_cnt) && !ate.len) {
+			addr = data_wra;
+		}
+	}
+
+	/* Mount erases an open sector only if it has no gc_done ATE. Without one, what is left at
+	 * the close ATE location can come from such an erase that was interrupted.
+	 */
+	rc = zms_find_gc_done_ate(fs, addr, cycle_cnt);
+	if (rc == 1) {
+		zms_fill_close_ate(close_ate, addr, cycle_cnt);
+		rc = 0;
+	}
+
+	return rc;
 }
 
 /* compute previous addr of ATE */
@@ -823,13 +927,7 @@ static int zms_sector_close(struct zms_fs *fs)
 	struct zms_ate close_ate;
 	struct zms_ate garbage_ate;
 
-	/* Initialize all members to 0xff */
-	memset(&close_ate, 0xff, sizeof(struct zms_ate));
-
-	close_ate.id = ZMS_HEAD_ID;
-	close_ate.len = 0U;
-	close_ate.offset = (uint32_t)SECTOR_OFFSET(fs->ate_wra + fs->ate_size);
-	close_ate.cycle_cnt = fs->sector_cycle;
+	zms_fill_close_ate(&close_ate, fs->ate_wra + fs->ate_size, fs->sector_cycle);
 
 	/* When we close the sector, we must write all non used ATE with
 	 * a non valid (Junk) ATE.
@@ -853,9 +951,13 @@ static int zms_sector_close(struct zms_fs *fs)
 
 	fs->ate_wra = zms_close_ate_addr(fs, fs->ate_wra);
 
-	zms_ate_crc8_update(&close_ate);
-
-	(void)zms_flash_ate_wrt(fs, &close_ate);
+	if (zms_flash_ate_wrt(fs, &close_ate)) {
+		/* For example, an interrupted close left its ATE here. Step over the location as a
+		 * write does, so that the first ATE of the next sector does not go to the close
+		 * ATE location of that sector.
+		 */
+		fs->ate_wra -= fs->ate_size;
+	}
 
 	zms_sector_advance(fs, &fs->ate_wra);
 
@@ -1045,6 +1147,8 @@ static int zms_get_sector_header(struct zms_fs *fs, uint64_t addr, struct zms_at
 {
 	int rc;
 	uint64_t close_addr;
+	bool ebw_required =
+		flash_params_get_erase_cap(fs->flash_parameters) & FLASH_ERASE_C_EXPLICIT;
 
 	close_addr = zms_close_ate_addr(fs, addr);
 	/* read the second ate in the sector to get the close ATE */
@@ -1057,6 +1161,11 @@ static int zms_get_sector_header(struct zms_fs *fs, uint64_t addr, struct zms_at
 	rc = zms_flash_ate_rd(fs, close_addr + fs->ate_size, empty_ate);
 	if (rc) {
 		return rc;
+	}
+
+	if (ebw_required && flash_params_erase_value_readable(fs->flash_parameters) &&
+	    zms_empty_ate_valid(fs, empty_ate) && !zms_close_ate_valid(fs, close_ate)) {
+		return zms_recover_close_ate(fs, close_addr, empty_ate->cycle_cnt, close_ate);
 	}
 
 	return 0;
@@ -1469,7 +1578,7 @@ static int zms_init(struct zms_fs *fs)
 	 * search for the last valid ate using the recover_last_ate routine
 	 * and also update the data_wra
 	 */
-	rc = zms_recover_last_ate(fs, &addr, &data_wra);
+	rc = zms_recover_last_ate(fs, fs->sector_cycle, &addr, &data_wra);
 	if (rc) {
 		goto end;
 	}
@@ -1623,11 +1732,15 @@ end:
 		rc = zms_lookup_cache_rebuild(fs);
 	}
 #endif
-	/* If the sector is empty add a gc done ate to avoid having insufficient
-	 * space when doing gc.
+	/* If the sector has no gc done ate (it is empty, or the write of its gc done ate was
+	 * interrupted) add one to avoid having insufficient space when doing gc, and to be able
+	 * to recover the sector if its close is interrupted.
 	 */
-	if ((!rc) && (SECTOR_OFFSET(fs->ate_wra) == (fs->sector_size - 3 * fs->ate_size))) {
-		rc = zms_add_gc_done_ate(fs);
+	if ((!rc) && SECTOR_OFFSET(fs->ate_wra) && (fs->ate_wra > fs->data_wra)) {
+		rc = zms_find_gc_done_ate(fs, fs->ate_wra + fs->ate_size, fs->sector_cycle);
+		if (rc >= 0) {
+			rc = rc ? 0 : zms_add_gc_done_ate(fs);
+		}
 	}
 	k_mutex_unlock(&fs->zms_lock);
 
