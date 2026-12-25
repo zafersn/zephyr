@@ -813,6 +813,282 @@ ZTEST_F(zms, test_zms_corrupted_sector_close_operation)
 	/* Ensure that the ZMS is able to store new content. */
 	execute_long_pattern_write(max_id, &fixture->fs);
 }
+
+static int flash_sim_erase_calls_find(struct stats_hdr *hdr, void *arg, const char *name,
+				      uint16_t off)
+{
+	if (!strcmp(name, "flash_erase_calls")) {
+		uint32_t **flash_erase_stat = (uint32_t **)arg;
+		*flash_erase_stat = (uint32_t *)((uint8_t *)hdr + off);
+	}
+
+	return 0;
+}
+
+static int flash_sim_max_erase_calls_find(struct stats_hdr *hdr, void *arg, const char *name,
+					  uint16_t off)
+{
+	if (!strcmp(name, "max_erase_calls")) {
+		uint32_t **max_erase_calls = (uint32_t **)arg;
+		*max_erase_calls = (uint32_t *)((uint8_t *)hdr + off);
+	}
+
+	return 0;
+}
+
+/* IDs of the interrupted close tests: one is written once, one all the time, one is deleted */
+#define CLOSE_KEEP_ID    1
+#define CLOSE_COUNTER_ID 2
+#define CLOSE_DELETED_ID 3
+#define CLOSE_KEEP_VALUE 0xbeefU
+
+static void close_test_write(struct zms_fs *fs, uint32_t *counter)
+{
+	ssize_t len;
+
+	(*counter)++;
+	len = zms_write(fs, CLOSE_COUNTER_ID, counter, sizeof(*counter));
+	zassert_equal(len, sizeof(*counter), "write %u failed: %zd", *counter, len);
+}
+
+static void close_test_check(struct zms_fs *fs, uint32_t counter)
+{
+	uint32_t value;
+	ssize_t len;
+
+	len = zms_read(fs, CLOSE_KEEP_ID, &value, sizeof(value));
+	zassert_equal(len, sizeof(value), "entry lost after write %u: %zd", counter, len);
+	zassert_equal(value, CLOSE_KEEP_VALUE);
+
+	len = zms_read(fs, CLOSE_COUNTER_ID, &value, sizeof(value));
+	zassert_equal(len, sizeof(value), "counter lost after write %u: %zd", counter, len);
+	zassert_equal(value, counter, "read %u, last written %u", value, counter);
+
+	len = zms_read(fs, CLOSE_DELETED_ID, &value, sizeof(value));
+	zassert_equal(len, -ENOENT, "deleted entry is back: %zd", len);
+}
+
+static void close_test_mount(struct zms_fixture *fixture)
+{
+	int err;
+
+	/* Lose the state in RAM, as after a reset */
+	memset(&fixture->fs, 0, sizeof(fixture->fs));
+	(void)setup();
+	err = zms_mount(&fixture->fs);
+	zassert_ok(err, "zms_mount call failure: %d", err);
+}
+
+/* Fill the write sector up to a delete ATE in its last location. With junk, the location above
+ * it holds what is left of an interrupted write.
+ */
+static void close_test_fill(struct zms_fixture *fixture, bool junk, uint32_t *counter)
+{
+	struct zms_fs *fs = &fixture->fs;
+	const uint32_t free_ates = junk ? 2U : 1U;
+	uint8_t data[32];
+	ssize_t len;
+	int err;
+
+	memset(data, 0x33, sizeof(data));
+	len = zms_write(fs, CLOSE_DELETED_ID, data, sizeof(data));
+	zassert_equal(len, sizeof(data), "zms_write failed: %zd", len);
+	while (fs->ate_wra >= fs->data_wra + free_ates * fs->ate_size) {
+		close_test_write(fs, counter);
+	}
+	if (junk) {
+		err = flash_write(fs->flash_device,
+				  fs->offset + SECTOR_NUM(fs->ate_wra) * fs->sector_size +
+					  SECTOR_OFFSET(fs->ate_wra),
+				  data, fs->ate_size);
+		zassert_ok(err, "flash_write failed: %d", err);
+		close_test_mount(fixture);
+	}
+	err = zms_delete(fs, CLOSE_DELETED_ID);
+	zassert_ok(err, "zms_delete failed: %d", err);
+}
+
+/* Power down while the write sector is closed. Only len bytes are written of the close ATE, or
+ * of the ATE that is written skip writes after it. Nothing is written or erased after that.
+ */
+static void close_test_power_down(struct zms_fixture *fixture, uint32_t skip, uint32_t len)
+{
+	struct zms_fs *fs = &fixture->fs;
+	uint32_t *flash_write_stat;
+	uint32_t *flash_max_write_calls;
+	uint32_t *flash_max_len;
+	uint32_t *flash_erase_stat;
+	uint32_t *flash_max_erase_calls;
+	uint64_t addr;
+	uint32_t writes = 1U + skip;
+
+	stats_walk(fixture->sim_thresholds, flash_sim_max_write_calls_find, &flash_max_write_calls);
+	stats_walk(fixture->sim_thresholds, flash_sim_max_len_find, &flash_max_len);
+	stats_walk(fixture->sim_stats, flash_sim_write_calls_find, &flash_write_stat);
+	stats_walk(fixture->sim_thresholds, flash_sim_max_erase_calls_find, &flash_max_erase_calls);
+	stats_walk(fixture->sim_stats, flash_sim_erase_calls_find, &flash_erase_stat);
+
+	/* The close writes a garbage ATE to each free location first */
+	for (addr = fs->ate_wra; (uint32_t)addr && (addr >= fs->data_wra); addr -= fs->ate_size) {
+		writes++;
+	}
+
+	*flash_write_stat = 0;
+	*flash_max_write_calls = writes;
+	*flash_max_len = len;
+	*flash_erase_stat = 1;
+	*flash_max_erase_calls = 1;
+	(void)zms_sector_use_next(fs);
+	*flash_max_erase_calls = 0;
+	*flash_max_write_calls = 0;
+	*flash_max_len = 0;
+}
+
+static void close_test_start(struct zms_fixture *fixture, uint32_t *counter)
+{
+	const uint32_t keep = CLOSE_KEEP_VALUE;
+	ssize_t len;
+	int err;
+
+	*counter = 0U;
+	/* Start with sectors that were never used */
+	err = flash_flatten(fixture->fs.flash_device, fixture->fs.offset,
+			    fixture->fs.sector_size * fixture->fs.sector_count);
+	zassert_ok(err, "flash_flatten failed: %d", err);
+	err = zms_mount(&fixture->fs);
+	zassert_ok(err, "zms_mount call failure: %d", err);
+
+	len = zms_write(&fixture->fs, CLOSE_KEEP_ID, &keep, sizeof(keep));
+	zassert_equal(len, sizeof(keep));
+	close_test_write(&fixture->fs, counter);
+}
+
+/*
+ * Power down while the close ATE of a sector is written. The entries of that sector and of the
+ * sectors before it must stay readable, and no older value may come back, in the same run,
+ * after a remount, and after garbage collection went over all sectors.
+ */
+ZTEST_F(zms, test_zms_interrupted_close_keeps_entries)
+{
+	uint64_t write_sector;
+	uint32_t counter;
+	uint32_t entries;
+	int err;
+
+	for (uint32_t cut_sector = 0U; cut_sector < TEST_SECTOR_COUNT; cut_sector++) {
+		close_test_start(fixture, &counter);
+		for (uint32_t i = 0U; i < cut_sector; i++) {
+			err = zms_sector_use_next(&fixture->fs);
+			zassert_ok(err, "zms_sector_use_next failed: %d", err);
+			close_test_write(&fixture->fs, &counter);
+		}
+
+		close_test_fill(fixture, false, &counter);
+		close_test_power_down(fixture, 0U, 4U);
+		close_test_mount(fixture);
+		close_test_check(&fixture->fs, counter);
+
+		entries = fixture->fs.sector_size / fixture->fs.ate_size;
+		for (uint32_t i = 0U; i < entries / 2U; i++) {
+			close_test_write(&fixture->fs, &counter);
+		}
+		close_test_check(&fixture->fs, counter);
+		write_sector = SECTOR_NUM(fixture->fs.ate_wra);
+		close_test_mount(fixture);
+		zassert_equal(SECTOR_NUM(fixture->fs.ate_wra), write_sector,
+			      "write sector changed");
+		close_test_check(&fixture->fs, counter);
+
+		for (uint32_t i = 0U; i < 2U * TEST_SECTOR_COUNT * entries; i++) {
+			close_test_write(&fixture->fs, &counter);
+		}
+		close_test_check(&fixture->fs, counter);
+		close_test_mount(fixture);
+		close_test_check(&fixture->fs, counter);
+
+		err = zms_clear(&fixture->fs);
+		zassert_ok(err, "zms_clear call failure: %d", err);
+	}
+}
+
+/*
+ * The erase of an open sector can be interrupted too, when mount restarts garbage collection.
+ * What is left at the location of its close ATE must not make it a closed sector.
+ */
+ZTEST_F(zms, test_zms_interrupted_erase_of_open_sector)
+{
+	uint8_t junk[sizeof(struct zms_ate)];
+	struct zms_fs *fs = &fixture->fs;
+	uint32_t counter;
+	uint32_t next;
+	int err;
+
+	close_test_start(fixture, &counter);
+	/* Go once through all sectors and stop in one that is not the first */
+	for (uint32_t i = 0U; i < TEST_SECTOR_COUNT + 2U; i++) {
+		err = zms_sector_use_next(fs);
+		zassert_ok(err, "zms_sector_use_next failed: %d", err);
+		close_test_write(fs, &counter);
+	}
+
+	/* Power down after the close, before garbage collection */
+	close_test_fill(fixture, false, &counter);
+	close_test_power_down(fixture, 0U, sizeof(struct zms_ate));
+
+	next = (uint32_t)SECTOR_NUM(fs->ate_wra);
+	memset(junk, 0x5a, sizeof(junk));
+	err = flash_write(fs->flash_device,
+			  fs->offset + (next + 1U) * fs->sector_size - 2U * fs->ate_size, junk,
+			  sizeof(junk));
+	zassert_ok(err, "flash_write failed: %d", err);
+
+	close_test_mount(fixture);
+	close_test_check(fs, counter);
+	for (uint32_t i = 0U; i < 2U * TEST_SECTOR_COUNT * fs->sector_size / fs->ate_size; i++) {
+		close_test_write(fs, &counter);
+	}
+	close_test_check(fs, counter);
+}
+
+/*
+ * The sector whose close is interrupted had an interrupted write before: of its gc_done ATE, or
+ * of the ATE above its last one, which is a delete ATE.
+ */
+ZTEST_F(zms, test_zms_interrupted_close_after_interrupted_write)
+{
+	uint32_t counter;
+	int err;
+
+	for (uint32_t junk = 0U; junk < 2U; junk++) {
+		close_test_start(fixture, &counter);
+		err = zms_sector_use_next(&fixture->fs);
+		zassert_ok(err, "zms_sector_use_next failed: %d", err);
+		close_test_write(&fixture->fs, &counter);
+
+		if (!junk) {
+			/* The write after the close ATE is the gc_done ATE of the next sector */
+			close_test_fill(fixture, false, &counter);
+			close_test_power_down(fixture, 1U, 4U);
+			close_test_mount(fixture);
+			close_test_check(&fixture->fs, counter);
+		}
+
+		close_test_fill(fixture, junk, &counter);
+		close_test_power_down(fixture, 0U, 4U);
+		close_test_mount(fixture);
+		close_test_check(&fixture->fs, counter);
+
+		for (uint32_t i = 0U; i < 10U; i++) {
+			close_test_write(&fixture->fs, &counter);
+		}
+		close_test_check(&fixture->fs, counter);
+		close_test_mount(fixture);
+		close_test_check(&fixture->fs, counter);
+
+		err = zms_clear(&fixture->fs);
+		zassert_ok(err, "zms_clear call failure: %d", err);
+	}
+}
 #endif /* CONFIG_TEST_ZMS_SIMULATOR */
 
 /**
